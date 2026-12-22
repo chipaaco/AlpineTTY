@@ -15,10 +15,9 @@ android {
         versionCode = 1
         versionName = "1.0"
 
-        ndk {
-            // Solo compilamos para el procesador de 64 bits de tu Samsung (Exynos 1380)
-            abiFilters += listOf("arm64-v8a")
-        }
+//        ndk {
+//            abiFilters += listOf("arm64-v8a")
+//        }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -26,6 +25,9 @@ android {
         jniLibs {
             useLegacyPackaging = true
         }
+    }
+    androidResources {
+        noCompress += listOf("gz", "tgz", "tar")
     }
     buildTypes {
         release {
