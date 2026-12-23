@@ -30,12 +30,20 @@ class MainActivity : AppCompatActivity(), TerminalSessionClient, TerminalViewCli
             try {
                 val rootfsDir = RootfsManager.ensureExtracted(applicationContext)
                 runOnUiThread {
-                    startAlpineSession(rootfsDir)
+                    if (!isFinishing && !isDestroyed) {
+                        startAlpineSession(rootfsDir)
+                    }
                 }
             } catch (e: Exception) {
                 e.printStackTrace()
             }
         }.start()
+    }
+
+    override fun onDestroy() {
+        terminalSession?.finishIfRunning()
+        terminalSession = null
+        super.onDestroy()
     }
 
     private fun startAlpineSession(rootfsDir: File) {
@@ -82,7 +90,10 @@ class MainActivity : AppCompatActivity(), TerminalSessionClient, TerminalViewCli
     override fun onTitleChanged(changedSession: TerminalSession) {}
 
     override fun onSessionFinished(finishedSession: TerminalSession) {
-        // finish() -- mantener pantalla abierta para leer el output de blink
+        if (finishedSession === terminalSession) {
+            terminalSession = null
+        }
+        finish()
     }
 
     override fun onCopyTextToClipboard(session: TerminalSession, text: String?) {}

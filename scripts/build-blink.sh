@@ -14,29 +14,66 @@ cd "$WORK_DIR"
 # Fake root credentials, no-op chown as root, keep guest chroot inside the VFS,
 # and avoid host syscalls forbidden by Android's untrusted_app seccomp policy.
 git apply - <<'BLINK_PATCH'
+diff --git a/blink/devfs.c b/blink/devfs.c
+index f4fed3c..9869aca 100644
+--- a/blink/devfs.c
++++ b/blink/devfs.c
+@@ -133,15 +133,15 @@ struct VfsSystem g_devfs = {.name = "devfs",
+ #endif
+                                 .Socket = NULL,
+                                 .Socketpair = NULL,
+-                                .Tcgetattr = NULL,
+-                                .Tcsetattr = NULL,
+-                                .Tcflush = NULL,
+-                                .Tcdrain = NULL,
+-                                .Tcsendbreak = NULL,
+-                                .Tcflow = NULL,
+-                                .Tcgetsid = NULL,
+-                                .Tcgetpgrp = NULL,
+-                                .Tcsetpgrp = NULL,
++                                .Tcgetattr = HostfsTcgetattr,
++                                .Tcsetattr = HostfsTcsetattr,
++                                .Tcflush = HostfsTcflush,
++                                .Tcdrain = HostfsTcdrain,
++                                .Tcsendbreak = HostfsTcsendbreak,
++                                .Tcflow = HostfsTcflow,
++                                .Tcgetsid = HostfsTcgetsid,
++                                .Tcgetpgrp = HostfsTcgetpgrp,
++                                .Tcsetpgrp = HostfsTcsetpgrp,
+ #ifdef HAVE_SOCKATMARK
+                                 .Sockatmark = NULL,
+ #endif
 diff --git a/blink/hostfs.c b/blink/hostfs.c
-index ae8a538..c77a8dd 100644
+index ae8a538..5ccf43a 100644
 --- a/blink/hostfs.c
 +++ b/blink/hostfs.c
-@@ -656,6 +656,8 @@ int HostfsStat(struct VfsInfo *parent, const char *name, struct stat *st,
+@@ -655,7 +655,11 @@ int HostfsStat(struct VfsInfo *parent, const char *name, struct stat *st,
+   if (ret != -1) {
      st->st_ino =
          HostfsHash(st->st_dev, (const char *)&st->st_ino, sizeof(st->st_ino));
-     st->st_dev = parent->dev;
+-    st->st_dev = parent->dev;
++    if (!S_ISCHR(st->st_mode)) {
++      st->st_dev = parent->dev;
++    }
 +    st->st_uid = 0;
 +    st->st_gid = 0;
    }
    return ret;
  }
-@@ -673,6 +675,8 @@ int HostfsFstat(struct VfsInfo *info, struct stat *st) {
+@@ -672,7 +676,11 @@ int HostfsFstat(struct VfsInfo *info, struct stat *st) {
+   if (ret != -1) {
      st->st_ino =
          HostfsHash(st->st_dev, (const char *)&st->st_ino, sizeof(st->st_ino));
-     st->st_dev = info->dev;
+-    st->st_dev = info->dev;
++    if (!S_ISCHR(st->st_mode)) {
++      st->st_dev = info->dev;
++    }
 +    st->st_uid = 0;
 +    st->st_gid = 0;
    }
    return ret;
  }
-@@ -700,23 +704,18 @@ int HostfsFchmod(struct VfsInfo *info, mode_t mode) {
+@@ -700,23 +708,18 @@ int HostfsFchmod(struct VfsInfo *info, mode_t mode) {
  
  int HostfsChown(struct VfsInfo *parent, const char *name, uid_t uid, gid_t gid,
                  int flags) {
@@ -64,6 +101,19 @@ index ae8a538..c77a8dd 100644
  }
  
  int HostfsFtruncate(struct VfsInfo *info, off_t length) {
+diff --git a/blink/ioctl.c b/blink/ioctl.c
+index c23bf39..d06e1ce 100644
+--- a/blink/ioctl.c
++++ b/blink/ioctl.c
+@@ -356,6 +356,8 @@ int SysIoctl(struct Machine *m, int fildes, u64 request, i64 addr) {
+       return IoctlTiocgpgrp(m, fildes, addr);
+     case TIOCSPGRP_LINUX:
+       return IoctlTiocspgrp(m, fildes, addr);
++    case TIOCSCTTY_LINUX:
++      return VfsIoctl(fildes, TIOCSCTTY, (void *)(intptr_t)addr);
+ #ifndef DISABLE_NONPOSIX
+     case FIONBIO_LINUX:
+       return IoctlFionbio(m, fildes);
 diff --git a/blink/jitdump.c b/blink/jitdump.c
 index f1ea1ee..4674e52 100644
 --- a/blink/jitdump.c
@@ -91,6 +141,102 @@ index f1ea1ee..4674e52 100644
  #endif
  }
  
+diff --git a/blink/procfs.c b/blink/procfs.c
+index b3b4a71..545a612 100644
+--- a/blink/procfs.c
++++ b/blink/procfs.c
+@@ -18,10 +18,13 @@
+ ╚─────────────────────────────────────────────────────────────────────────────*/
+ #include "procfs.h"
+ #include <fcntl.h>
++#include <limits.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include "atomic.h"
++#include "devfs.h"
+ #include "errno.h"
++#include "hostfs.h"
+ #include "log.h"
+ #include "machine.h"
+ #include "timespec.h"
+@@ -126,6 +129,7 @@ static int ProcfsFilesystemsRead(struct VfsInfo *, struct ProcfsOpenFile *);
+ 
+ static int ProcfsPiddirReaddir(struct VfsInfo *, struct dirent *);
+ static ssize_t ProcfsPiddirExeReadlink(struct VfsInfo *, char **);
++static ssize_t ProcfsFdReadlink(struct VfsInfo *, char **);
+ static ssize_t ProcfsPiddirCwdReadlink(struct VfsInfo *, char **);
+ static ssize_t ProcfsPiddirRootReadlink(struct VfsInfo *, char **);
+ static int ProcfsPiddirMountsRead(struct VfsInfo *, struct ProcfsOpenFile *);
+@@ -365,6 +369,31 @@ static int ProcfsFinddir(struct VfsInfo *parent, const char *name,
+         }
+       }
+       break;
++    case PROCFS_PIDDIR_FDDIR_TYPE: {
++      char *end;
++      long fd = strtol(name, &end, 10);
++      if (!*name || *end || fd < 0 || fd > INT_MAX) {
++        enoent();
++        goto cleananddie;
++      }
++      if (VfsGetFd(fd, output) == -1) {
++        enoent();
++        goto cleananddie;
++      }
++      unassert(!VfsFreeInfo(*output));
++      *output = NULL;
++      if (ProcfsCreateInfo(&procoutput) == -1) {
++        goto cleananddie;
++      }
++      procoutput->ino = procparent->ino + 1000 + fd;
++      procoutput->mode = S_IFLNK | 0777;
++      procoutput->uid = procparent->uid;
++      procoutput->gid = procparent->gid;
++      procoutput->time = GetTime();
++      snprintf(procoutput->name, sizeof(procoutput->name), "%ld", fd);
++      procoutput->readlink = ProcfsFdReadlink;
++      break;
++    }
+   }
+   if (procoutput == NULL) {
+     enoent();
+@@ -1147,6 +1176,37 @@ static ssize_t ProcfsPiddirExeReadlink(struct VfsInfo *info, char **buf) {
+   return len;
+ }
+ 
++static ssize_t ProcfsFdReadlink(struct VfsInfo *info, char **buf) {
++  struct ProcfsInfo *procinfo = (struct ProcfsInfo *)info->data;
++  struct VfsInfo *vfsinfo;
++  char path[64], target[VFS_PATH_MAX];
++  ssize_t len;
++  int fd = atoi(procinfo->name);
++  if (VfsGetFd(fd, &vfsinfo) == -1) {
++    return -1;
++  }
++  if ((vfsinfo->device->ops == &g_hostfs.ops ||
++       vfsinfo->device->ops == &g_devfs.ops) &&
++      vfsinfo->data) {
++    struct HostfsInfo *hostinfo = (struct HostfsInfo *)vfsinfo->data;
++    if (hostinfo->filefd != -1) {
++      snprintf(path, sizeof(path), "/proc/self/fd/%d", hostinfo->filefd);
++      len = readlink(path, target, sizeof(target) - 1);
++      unassert(!VfsFreeInfo(vfsinfo));
++      if (len == -1) {
++        return -1;
++      }
++      target[len] = '\0';
++      if (!(*buf = strdup(target))) {
++        return enomem();
++      }
++      return len;
++    }
++  }
++  unassert(!VfsFreeInfo(vfsinfo));
++  return einval();
++}
++
+ static ssize_t ProcfsPiddirCwdReadlink(struct VfsInfo *info, char **buf) {
+   return VfsPathBuildFull(g_cwdinfo, NULL, buf);
+ }
 diff --git a/blink/syscall.c b/blink/syscall.c
 index 77bb45d..80a1a0d 100644
 --- a/blink/syscall.c
@@ -355,7 +501,7 @@ index 77bb45d..80a1a0d 100644
      SYSCALL(2, 0x083, "sigaltstack", SysSigaltstack, STRACE_2);
      SYSCALL(3, 0x085, "mknod", SysMknod, STRACE_3);
 diff --git a/blink/vfs.c b/blink/vfs.c
-index 31a8685..e757a58 100644
+index 31a8685..3637fd0 100644
 --- a/blink/vfs.c
 +++ b/blink/vfs.c
 @@ -1,3 +1,4 @@
@@ -363,7 +509,53 @@ index 31a8685..e757a58 100644
  /*-*- mode:c;indent-tabs-mode:nil;c-basic-offset:2;tab-width:8;coding:utf-8 -*-│
  │ vi: set et ft=c ts=2 sts=2 sw=2 fenc=utf-8                               :vi │
  ╞══════════════════════════════════════════════════════════════════════════════╡
-@@ -1263,45 +1264,15 @@ int VfsStat(int dirfd, const char *name, struct stat *st, int flags) {
+@@ -22,6 +23,7 @@
+ #include <stdarg.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/ioctl.h>
+ #include <sys/mman.h>
+ #include <sys/stat.h>
+ #include "assert.h"
+@@ -194,8 +196,6 @@ int VfsInit(const char *prefix) {
+   // Some Linux tests require that when EMFILE occurs,
+   // the fd returned before it must be the maximum possible.
+ 
+-  // Force initialization of the logger fd.
+-  LogInfo(__FILE__, __LINE__, "Initializing VFS");
+   for (fd = kMinBlinkFd; HostfsWrapFd(fd, false, &info) != -1; ++fd) {
+     unassert(!VfsSetFd(fd, info));
+   }
+@@ -1116,6 +1116,28 @@ int VfsOpen(int dirfd, const char *name, int flags, int mode) {
+   if (!*name) {
+     return enoent();
+   }
++  if (!strcmp(name, "/dev/tty")) {
++    int i, ttyfd = open("/dev/tty", flags | O_CLOEXEC);
++    if (ttyfd == -1) {
++      for (i = 0; i < 3; ++i) {
++        if (isatty(i)) {
++          ttyfd = dup(i);
++          break;
++        }
++      }
++    }
++    if (ttyfd == -1) {
++      return -1;
++    }
++    if (HostfsWrapFd(ttyfd, false, &out) == -1) {
++      close(ttyfd);
++      return -1;
++    }
++    if ((ret = VfsAddFd(out)) == -1) {
++      unassert(!VfsFreeInfo(out));
++    }
++    return ret;
++  }
+   if (VfsHandleDirfdName(dirfd, name, &dir, newname) == -1) {
+     return -1;
+   }
+@@ -1263,45 +1285,15 @@ int VfsStat(int dirfd, const char *name, struct stat *st, int flags) {
  }
  
  int VfsChown(int dirfd, const char *name, uid_t uid, gid_t gid, int flags) {
@@ -413,6 +605,32 @@ index 31a8685..e757a58 100644
  }
  
  int VfsRename(int olddirfd, const char *oldname, int newdirfd,
+@@ -1763,7 +1755,12 @@ int VfsIoctl(int fd, unsigned long request, void *arg) {
+   if (VfsGetFd(fd, &info) == -1) {
+     return -1;
+   }
+-  if (info->device->ops->Ioctl) {
++  if ((info->device->ops == &g_hostfs.ops ||
++       info->device->ops == &g_devfs.ops) &&
++      (request == TIOCGPGRP || request == TIOCSPGRP || request == TIOCSCTTY ||
++       request == TIOCGWINSZ || request == TIOCSWINSZ)) {
++    ret = HostfsIoctl(info, request, arg);
++  } else if (info->device->ops->Ioctl) {
+     ret = info->device->ops->Ioctl(info, request, arg);
+   } else {
+     errno = ENOTTY;
+diff --git a/blink/vfs.h b/blink/vfs.h
+index aa36f0d..e1d085e 100644
+--- a/blink/vfs.h
++++ b/blink/vfs.h
+@@ -286,6 +286,7 @@ int VfsFreeDevice(struct VfsDevice *);
+ int VfsFreeInfo(struct VfsInfo *);
+ int VfsAddFd(struct VfsInfo *);
+ int VfsFreeFd(int, struct VfsInfo **);
++int VfsGetFd(int, struct VfsInfo **);
+ int VfsSetFd(int, struct VfsInfo *);
+ ssize_t VfsPathBuildFull(struct VfsInfo *, struct VfsInfo *, char **);
+ ssize_t VfsPathBuild(struct VfsInfo *, struct VfsInfo *, bool,
 BLINK_PATCH
 
 build_arch() {
